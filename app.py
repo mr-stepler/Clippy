@@ -126,6 +126,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -178,6 +179,8 @@ RGB_COLOR_RE = re.compile(r"^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*(?:
 HSL_COLOR_RE = re.compile(r"^hsla?\(\s*\d{1,3}\s*,\s*\d{1,3}%\s*,\s*\d{1,3}%\s*(?:,\s*[\d.]+\s*)?\)$", re.IGNORECASE)
 URL_RE = re.compile(r"^(https?://|www\.)\S+$", re.IGNORECASE)
 TITLE_TAG_RE = re.compile(rb"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+IMAGE_FILE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
+DEFAULT_SCREENSHOT_FOLDER = os.path.expanduser("~/Desktop")
 
 CODE_HINTS = (
     "def ", "class ", "function", "=>", "import ", "#include", "console.log(",
@@ -906,12 +909,20 @@ class HotkeyCaptureField(QLineEdit):
 
 
 class SettingsDialog(QDialog):
-    """Minimal settings panel for the global hotkey and link previews."""
+    """Settings panel for the hotkey, link previews, and screenshot capture."""
 
-    def __init__(self, current_hotkey, fetch_previews, parent=None):
+    def __init__(
+        self,
+        current_hotkey,
+        fetch_previews,
+        auto_import_screenshots=False,
+        screenshot_folder=DEFAULT_SCREENSHOT_FOLDER,
+        parent=None,
+    ):
         super().__init__(parent)
         self.setWindowTitle("Clippy Settings")
-        self.setFixedWidth(300)
+        self.setFixedWidth(340)
+        self.screenshot_folder = os.path.abspath(os.path.expanduser(screenshot_folder))
         self.setStyleSheet("""
             QDialog { background-color: #1e1e1e; }
             QLabel { color: #cccccc; font-size: 12px; }
@@ -944,6 +955,32 @@ class SettingsDialog(QDialog):
         self.fetch_previews_checkbox.setChecked(fetch_previews)
         form.addRow(self.fetch_previews_checkbox)
 
+        self.screenshot_capture_checkbox = QCheckBox("Auto-add new images", self)
+        self.screenshot_capture_checkbox.setChecked(auto_import_screenshots)
+        form.addRow("Screenshots:", self.screenshot_capture_checkbox)
+
+        folder_layout = QHBoxLayout()
+        self.screenshot_folder_label = QLabel(self)
+        self.screenshot_folder_label.setWordWrap(True)
+        self.screenshot_folder_label.setToolTip(self.screenshot_folder)
+        self._update_screenshot_folder_label()
+        folder_layout.addWidget(self.screenshot_folder_label, 1)
+
+        choose_folder_button = QPushButton("Choose…", self)
+        choose_folder_button.setToolTip("Choose the folder where macOS saves screenshots")
+        choose_folder_button.clicked.connect(self._choose_screenshot_folder)
+        folder_layout.addWidget(choose_folder_button)
+        form.addRow("Folder:", folder_layout)
+
+        screenshot_hint = QLabel(
+            "New image files saved here are added; existing files are ignored. "
+            "macOS may ask for folder access.",
+            self,
+        )
+        screenshot_hint.setWordWrap(True)
+        screenshot_hint.setStyleSheet("color: #999999; font-size: 11px;")
+        form.addRow(screenshot_hint)
+
         layout.addLayout(form)
 
         buttons = QDialogButtonBox(
@@ -958,6 +995,21 @@ class SettingsDialog(QDialog):
         if cancel_button is not None:
             cancel_button.setToolTip("Cancel")
         layout.addWidget(buttons)
+
+    def _choose_screenshot_folder(self):
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "Choose screenshot folder",
+            self.screenshot_folder,
+            QFileDialog.Option.ShowDirsOnly,
+        )
+        if folder:
+            self.screenshot_folder = os.path.abspath(os.path.expanduser(folder))
+            self._update_screenshot_folder_label()
+
+    def _update_screenshot_folder_label(self):
+        self.screenshot_folder_label.setText(self.screenshot_folder)
+        self.screenshot_folder_label.setToolTip(self.screenshot_folder)
 
     def _update_hotkey_warning(self, _text=None):
         parsed_keys = HotkeyListenerThread.parse_hotkey(self.hotkey_field.hotkey)
@@ -974,7 +1026,12 @@ class SettingsDialog(QDialog):
             )
 
     def result_values(self):
-        return self.hotkey_field.hotkey, self.fetch_previews_checkbox.isChecked()
+        return (
+            self.hotkey_field.hotkey,
+            self.fetch_previews_checkbox.isChecked(),
+            self.screenshot_capture_checkbox.isChecked(),
+            self.screenshot_folder,
+        )
 
 
 class ClipboardApp(QWidget):
@@ -1005,6 +1062,18 @@ class ClipboardApp(QWidget):
             SETTINGS.setValue("hotkey", self.hotkey)
 
         self.fetch_previews_enabled = SETTINGS.value("fetch_link_previews", False, type=bool)
+        self.auto_import_screenshots = SETTINGS.value(
+            "auto_import_screenshots", False, type=bool
+        )
+        saved_screenshot_folder = (
+            SETTINGS.value("screenshot_folder", DEFAULT_SCREENSHOT_FOLDER, type=str)
+            or DEFAULT_SCREENSHOT_FOLDER
+        )
+        self.screenshot_folder = os.path.abspath(os.path.expanduser(saved_screenshot_folder))
+        self._screenshot_monitor_baselined = False
+        self._screenshot_scan_warning_reported = False
+        self._seen_screenshot_files = {}
+        self._pending_screenshot_files = {}
 
         # UI widget declarations
         self.search_bar = None
@@ -1042,6 +1111,14 @@ class ClipboardApp(QWidget):
         self.toast_timer = QTimer(self)
         self.toast_timer.setSingleShot(True)
         self.toast_timer.timeout.connect(self.hide_toast)
+
+        # Optional monitor for new image files in the macOS screenshot folder.
+        self.screenshot_scan_timer = QTimer(self)
+        self.screenshot_scan_timer.setInterval(1000)
+        self.screenshot_scan_timer.timeout.connect(self._scan_screenshot_folder)
+        self._configure_screenshot_monitor(
+            self.auto_import_screenshots, self.screenshot_folder
+        )
 
         # Global hotkey listener
         self.hotkey_signal = HotkeySignal()
@@ -1123,8 +1200,8 @@ class ClipboardApp(QWidget):
                 border-radius: 6px; 
                 outline: none; 
             }
-            QListWidget::item { 
-                padding: 0px; 
+            QListWidget::item {
+                padding: 0px;
                 border-bottom: 1px solid #2d2d2d; 
                 border-radius: 4px; 
             }
@@ -1265,19 +1342,158 @@ class ClipboardApp(QWidget):
     # --- Settings / hotkey ------------------------------------------------
 
     def open_settings(self):
-        dialog = SettingsDialog(self.hotkey, self.fetch_previews_enabled, self)
+        dialog = SettingsDialog(
+            self.hotkey,
+            self.fetch_previews_enabled,
+            self.auto_import_screenshots,
+            self.screenshot_folder,
+            self,
+        )
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            new_hotkey, fetch_previews = dialog.result_values()
+            new_hotkey, fetch_previews, auto_import, screenshot_folder = dialog.result_values()
             if new_hotkey != self.hotkey:
                 self.apply_hotkey(new_hotkey)
             self.fetch_previews_enabled = fetch_previews
             SETTINGS.setValue("fetch_link_previews", fetch_previews)
+            self._configure_screenshot_monitor(auto_import, screenshot_folder)
+            SETTINGS.setValue("auto_import_screenshots", auto_import)
+            SETTINGS.setValue("screenshot_folder", self.screenshot_folder)
 
     def apply_hotkey(self, hotkey):
         """Update the live listener in place and persist the new combo."""
         self.listener_thread.set_hotkey(hotkey)
         self.hotkey = hotkey
         SETTINGS.setValue("hotkey", hotkey)
+
+    def _configure_screenshot_monitor(self, enabled, folder):
+        """Set up optional monitoring, ignoring images already in the folder."""
+        if self.screenshot_scan_timer.isActive():
+            self.screenshot_scan_timer.stop()
+
+        self.auto_import_screenshots = bool(enabled)
+        folder = folder or DEFAULT_SCREENSHOT_FOLDER
+        self.screenshot_folder = os.path.abspath(os.path.expanduser(folder))
+        self._screenshot_monitor_baselined = False
+        self._screenshot_scan_warning_reported = False
+        self._seen_screenshot_files.clear()
+        self._pending_screenshot_files.clear()
+
+        if not self.auto_import_screenshots:
+            LOGGER.info("Automatic screenshot-folder import is disabled.")
+            return
+
+        # Establish the baseline immediately, so turning the option on never
+        # floods history with images that were already in the chosen folder.
+        self._scan_screenshot_folder()
+        self.screenshot_scan_timer.start()
+        LOGGER.info("Automatic screenshot-folder import enabled.")
+
+    def _screenshot_folder_signatures(self):
+        """Return file signatures for supported images directly in the folder."""
+        signatures = {}
+        with os.scandir(self.screenshot_folder) as entries:
+            for entry in entries:
+                if not entry.name.lower().endswith(IMAGE_FILE_EXTENSIONS):
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    stat = entry.stat(follow_symlinks=False)
+                except OSError:
+                    # Files can disappear or still be moving while the folder is scanned.
+                    continue
+
+                path = os.path.abspath(entry.path)
+                mtime_ns = getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1_000_000_000))
+                signatures[path] = (stat.st_size, mtime_ns, stat.st_ino)
+        return signatures
+
+    def _scan_screenshot_folder(self):
+        """Import newly-created image files once their writes have settled."""
+        if not self.auto_import_screenshots:
+            return
+
+        try:
+            current_files = self._screenshot_folder_signatures()
+        except OSError as error:
+            if not self._screenshot_scan_warning_reported:
+                LOGGER.warning(
+                    "Cannot read the screenshot folder (%s): %s",
+                    os.path.basename(self.screenshot_folder), error,
+                )
+                self._screenshot_scan_warning_reported = True
+            return
+
+        if self._screenshot_scan_warning_reported:
+            LOGGER.info("Screenshot-folder access is available again.")
+            self._screenshot_scan_warning_reported = False
+
+        if not self._screenshot_monitor_baselined:
+            self._seen_screenshot_files = current_files
+            self._pending_screenshot_files.clear()
+            self._screenshot_monitor_baselined = True
+            LOGGER.info(
+                "Screenshot-folder baseline initialized; ignoring %d existing images.",
+                len(current_files),
+            )
+            return
+
+        tracked_paths = set(self._seen_screenshot_files) | set(self._pending_screenshot_files)
+        for path in tracked_paths - set(current_files):
+            self._seen_screenshot_files.pop(path, None)
+            self._pending_screenshot_files.pop(path, None)
+
+        for path, signature in current_files.items():
+            if self._seen_screenshot_files.get(path) == signature:
+                self._pending_screenshot_files.pop(path, None)
+                continue
+
+            pending = self._pending_screenshot_files.get(path)
+            if pending is None or pending["signature"] != signature:
+                pending = {
+                    "signature": signature,
+                    "stable_scans": 0,
+                    "read_failures": 0,
+                }
+            pending["stable_scans"] += 1
+            self._pending_screenshot_files[path] = pending
+            if pending["stable_scans"] < 2:
+                continue
+
+            image = QImage(path)
+            if image.isNull():
+                pending["read_failures"] += 1
+                if pending["read_failures"] >= 8:
+                    self._seen_screenshot_files[path] = signature
+                    self._pending_screenshot_files.pop(path, None)
+                    LOGGER.warning("Skipping an unreadable image in the screenshot folder.")
+                continue
+
+            if self._add_image_file_to_history(path, image):
+                self._seen_screenshot_files[path] = signature
+                self._pending_screenshot_files.pop(path, None)
+                LOGGER.info("Automatically added a new image from the screenshot folder.")
+
+    def _add_image_file_to_history(self, file_path, image=None):
+        """Add or refresh a file-backed image item in clipboard history."""
+        file_path = os.path.abspath(os.path.expanduser(file_path))
+        image = image if image is not None else QImage(file_path)
+        if image.isNull():
+            return False
+
+        key = ("image_path", file_path)
+        existing = self._content_index.get(key)
+        was_pinned = bool(existing and existing.get("pinned"))
+        if existing is not None:
+            self._remove_from_history(existing)
+
+        item = {"type": "image", "data": image, "path": file_path, "pinned": was_pinned}
+        self._add_to_history(item)
+        self._enforce_history_limit()
+        if was_pinned:
+            self._save_pinned()
+        self._render_list()
+        return True
 
     # --- Persistence of pinned items ---------------------------------------
 
@@ -1519,26 +1735,11 @@ class ClipboardApp(QWidget):
             urls = mime_data.urls()
             if urls and urls[0].isLocalFile():
                 file_path = urls[0].toLocalFile()
-                if file_path.lower().endswith(('.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif')):
+                if file_path.lower().endswith(IMAGE_FILE_EXTENSIONS):
                     if file_path != self.last_image_key:
-                        image = QImage(file_path)
-                        if not image.isNull():
-                            self.last_image_key = file_path
+                        if self._add_image_file_to_history(file_path):
+                            self.last_image_key = os.path.abspath(file_path)
                             self.last_clip_text = ""
-
-                            key = ("image_path", file_path)
-                            existing = self._content_index.get(key)
-                            was_pinned = bool(existing and existing.get("pinned"))
-                            if existing is not None:
-                                self._remove_from_history(existing)
-
-                            new_item = {"type": "image", "data": image, "path": file_path, "pinned": was_pinned}
-                            self._add_to_history(new_item)
-                            self._enforce_history_limit()
-                            if was_pinned:
-                                self._save_pinned()
-
-                            self._render_list()
                     return
 
         # 2. Handle screenshots from memory
@@ -1768,8 +1969,10 @@ class ClipboardApp(QWidget):
             super().keyPressEvent(event)
 
     def shutdown(self):
-        """Flush pinned items and stop the hotkey listener; safe to call twice."""
+        """Flush pinned items and stop background activity; safe to call twice."""
         self._save_pinned()
+        if self.screenshot_scan_timer:
+            self.screenshot_scan_timer.stop()
         if self.listener_thread:
             self.listener_thread.stop()
 
